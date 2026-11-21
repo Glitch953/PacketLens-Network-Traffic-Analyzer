@@ -1,4 +1,10 @@
 
+from datetime import datetime, timezone
+import json
+import os
+
+from investigation import generate_findings
+
 DNS_TYPE_NAMES = {
     1: "A",
     2: "NS",
@@ -23,27 +29,24 @@ DNS_RESPONSE_CODES = {
 
 
 def get_value(item, *keys, default="Unknown"):
-    """Get a value using the first matching key."""
-
     if isinstance(item, dict):
         for key in keys:
             if key in item:
                 return item[key]
-
     return default
 
 
 def get_dns_type_label(value):
-    """Accept either a numeric DNS type or its textual name."""
     if isinstance(value, str):
         return value.upper()
+
     return DNS_TYPE_NAMES.get(value, f"Unknown ({value})")
 
 
 def get_dns_response_code_label(value):
-    """Accept numeric Scapy codes or textual analyzer labels."""
     if isinstance(value, str):
         normalized = value.lower()
+
         textual_codes = {
             "ok": "NOERROR",
             "noerror": "NOERROR",
@@ -57,14 +60,32 @@ def get_dns_response_code_label(value):
             "notauth": "NOTAUTH",
             "notzone": "NOTZONE"
         }
+
         return textual_codes.get(normalized, value.upper())
-    return DNS_RESPONSE_CODES.get(value, f"Unknown ({value})")
+
+    return DNS_RESPONSE_CODES.get(
+        value,
+        f"Unknown ({value})"
+    )
+
+
+def format_timestamp(timestamp):
+    if timestamp is None:
+        return "Unknown"
+
+    try:
+        return datetime.fromtimestamp(
+            timestamp,
+            tz=timezone.utc
+        ).strftime("%Y-%m-%d %H:%M:%S.%f UTC")
+    except (TypeError, ValueError, OSError, OverflowError):
+        return str(timestamp)
 
 
 def generate_report(results, output_path):
 
-    # Get analysis results
     protocol_stats = results["protocol_stats"]
+
     dns_queries = results["dns_queries"]
     dns_query_types = results["dns_query_types"]
     dns_response_types = results["dns_response_types"]
@@ -74,10 +95,26 @@ def generate_report(results, output_path):
     dns_transactions = results["dns_transactions"]
     dns_transaction_stats = results["dns_transaction_stats"]
 
+    tcp_connections = results.get("tcp_connections", {})
+    tcp_connection_stats = results.get("tcp_connection_stats", {})
+    tcp_flag_counts = results.get("tcp_flag_counts", {})
+
+    # ==========================================
+    # HTTP DATA
+    # ==========================================
+
+    http_requests = results.get("http_requests", [])
+    http_method_counts = results.get("http_method_counts", {})
+    http_host_counts = results.get("http_host_counts", {})
+    http_request_count = results.get(
+        "http_request_count",
+        len(http_requests)
+    )
+
     report_content = ""
 
     # ==========================================
-    # Report Header
+    # REPORT HEADER
     # ==========================================
 
     report_content += "==========================================\n"
@@ -85,7 +122,33 @@ def generate_report(results, output_path):
     report_content += "==========================================\n\n"
 
     # ==========================================
-    # Protocol Statistics
+    # INVESTIGATION FINDINGS
+    # ==========================================
+
+    report_content += "========== Investigation Findings ==========\n"
+
+    findings = generate_findings(results)
+
+    if findings:
+
+        for number, finding in enumerate(findings, start=1):
+
+            report_content += (
+                f"[{finding['severity']}] {number}. {finding['title']}\n"
+            )
+
+            report_content += f"    {finding['details']}\n"
+
+    else:
+        report_content += "Nothing notable was found.\n"
+
+    report_content += (
+        "\nFindings are leads to verify in the packets, "
+        "not final conclusions.\n\n"
+    )
+
+    # ==========================================
+    # PROTOCOL STATISTICS
     # ==========================================
 
     report_content += "========== Protocol Statistics ==========\n"
@@ -96,7 +159,321 @@ def generate_report(results, output_path):
     report_content += "\n"
 
     # ==========================================
-    # DNS Summary
+    # TCP SUMMARY
+    # ==========================================
+
+    report_content += "========== TCP Summary ==========\n"
+
+    report_content += (
+        f"Total TCP Connections: "
+        f"{tcp_connection_stats.get('total_connections', 0)}\n"
+    )
+
+    report_content += (
+        f"Total TCP Packets: "
+        f"{tcp_connection_stats.get('total_packets', 0)}\n"
+    )
+
+    report_content += (
+        f"Total TCP Bytes: "
+        f"{tcp_connection_stats.get('total_bytes', 0)}\n"
+    )
+
+    report_content += "\n"
+
+    # ==========================================
+    # TCP GLOBAL FLAG STATISTICS
+    # ==========================================
+
+    report_content += "========== TCP Flag Statistics ==========\n"
+
+    if tcp_flag_counts:
+
+        for flag_name, count in tcp_flag_counts.items():
+            report_content += f"{flag_name}: {count}\n"
+
+    else:
+        report_content += "No TCP flags found.\n"
+
+    report_content += "\n"
+
+    # ==========================================
+    # TCP RETRANSMISSIONS
+    # ==========================================
+
+    sequence_stats = results.get("tcp_sequence_stats", {})
+    sequence_events = results.get("tcp_sequence_events", [])
+
+    report_content += "========== TCP Retransmissions ==========\n"
+
+    report_content += (
+        f"Data Segments: {sequence_stats.get('total_segments', 0)}\n"
+        f"Full Retransmissions: "
+        f"{sequence_stats.get('full_retransmissions', 0)}\n"
+        f"Partial Retransmissions: "
+        f"{sequence_stats.get('partial_retransmissions', 0)}\n"
+        f"Out-of-Order Segments: "
+        f"{sequence_stats.get('out_of_order_segments', 0)}\n"
+        f"Retransmitted Bytes: "
+        f"{sequence_stats.get('retransmitted_bytes', 0)}\n"
+    )
+
+    if sequence_events:
+
+        report_content += "\nEvents:\n"
+
+        for event in sequence_events:
+
+            source_ip, source_port = event["direction"][0:2]
+
+            report_content += (
+                f"  Packet {event['packet']}: {event['type']} "
+                f"from {source_ip}:{source_port} "
+                f"(SEQ {event['seq']}, {event['length']} bytes)\n"
+            )
+
+    report_content += "\n"
+
+    # ==========================================
+    # TCP CONNECTION DETAILS
+    # ==========================================
+
+    report_content += "========== TCP Connection Details ==========\n"
+
+    if tcp_connections:
+
+        for connection_number, (connection_key, connection) in enumerate(
+            tcp_connections.items(),
+            start=1
+        ):
+
+            endpoints = connection.get("endpoints", {})
+            states = connection.get("states", {})
+            flags = connection.get("flags", {})
+
+            report_content += (
+                f"\n---------- Connection {connection_number} ----------\n"
+            )
+
+            report_content += (
+                f"Connection Generation: "
+                f"{connection_key[1] if isinstance(connection_key, tuple) else 'Unknown'}\n"
+            )
+
+            report_content += (
+                f"Client IP: "
+                f"{endpoints.get('client_ip', 'Unknown')}\n"
+            )
+
+            report_content += (
+                f"Client Port: "
+                f"{endpoints.get('client_port', 'Unknown')}\n"
+            )
+
+            report_content += (
+                f"Server IP: "
+                f"{endpoints.get('server_ip', 'Unknown')}\n"
+            )
+
+            report_content += (
+                f"Server Port: "
+                f"{endpoints.get('server_port', 'Unknown')}\n"
+            )
+
+            report_content += (
+                f"Protocol: "
+                f"{connection.get('protocol', 'TCP')}\n"
+            )
+
+            report_content += (
+                f"Packets: "
+                f"{connection.get('packets', 0)}\n"
+            )
+
+            report_content += (
+                f"Bytes: "
+                f"{connection.get('bytes', 0)}\n"
+            )
+
+            report_content += (
+                f"First Seen: "
+                f"{format_timestamp(connection.get('first_seen'))}\n"
+            )
+
+            report_content += (
+                f"Last Seen: "
+                f"{format_timestamp(connection.get('last_seen'))}\n"
+            )
+
+            report_content += (
+                f"Duration: "
+                f"{connection.get('duration', 0.0):.6f} seconds\n"
+            )
+
+            report_content += "\nTCP States:\n"
+
+            report_content += (
+                f"  Client: {states.get('client', 'UNKNOWN')}\n"
+            )
+
+            report_content += (
+                f"  Server: {states.get('server', 'UNKNOWN')}\n"
+            )
+
+            report_content += "\nConnection Flags:\n"
+
+            if flags:
+
+                for flag_name, count in flags.items():
+                    report_content += f"  {flag_name}: {count}\n"
+
+            else:
+                report_content += "  No flags found.\n"
+
+            report_content += (
+                f"\nSimultaneous Open: "
+                f"{connection.get('simultaneous_open', False)}\n"
+            )
+
+            report_content += (
+                f"Capture Started Mid-Connection: "
+                f"{connection.get('midstream', False)}\n"
+            )
+
+            report_content += (
+                f"Termination Reason: "
+                f"{connection.get('termination') or 'Not terminated'}\n"
+            )
+
+            report_content += (
+                "------------------------------------------\n"
+            )
+
+    else:
+        report_content += "No TCP connections found.\n"
+
+    report_content += "\n"
+
+    # ==========================================
+    # HTTP SUMMARY
+    # ==========================================
+
+    report_content += "========== HTTP Summary ==========\n"
+
+    report_content += (
+        f"Total HTTP Requests: {http_request_count}\n"
+    )
+
+    report_content += "\n"
+
+    # ==========================================
+    # HTTP METHOD STATISTICS
+    # ==========================================
+
+    report_content += "========== HTTP Method Statistics ==========\n"
+
+    if http_method_counts:
+
+        for method, count in http_method_counts.items():
+            report_content += f"{method}: {count}\n"
+
+    else:
+        report_content += "No HTTP methods found.\n"
+
+    report_content += "\n"
+
+    # ==========================================
+    # HTTP HOST STATISTICS
+    # ==========================================
+
+    report_content += "========== HTTP Host Statistics ==========\n"
+
+    if http_host_counts:
+
+        for host, count in http_host_counts.items():
+            report_content += f"{host}: {count}\n"
+
+    else:
+        report_content += "No HTTP hosts found.\n"
+
+    report_content += "\n"
+
+    # ==========================================
+    # HTTP REQUEST DETAILS
+    # ==========================================
+
+    report_content += "========== HTTP Request Details ==========\n"
+
+    if http_requests:
+
+        for request_number, request in enumerate(
+            http_requests,
+            start=1
+        ):
+
+            report_content += (
+                f"\n---------- HTTP Request {request_number} ----------\n"
+            )
+
+            report_content += (
+                f"Method: {get_value(request, 'method')}\n"
+            )
+
+            report_content += (
+                f"Path: {get_value(request, 'path')}\n"
+            )
+
+            report_content += (
+                f"Version: {get_value(request, 'version')}\n"
+            )
+
+            report_content += (
+                f"Host: {get_value(request, 'host')}\n"
+            )
+
+            report_content += (
+                f"User-Agent: {get_value(request, 'user_agent')}\n"
+            )
+
+            report_content += (
+                f"Time: "
+                f"{format_timestamp(request.get('timestamp'))}\n"
+            )
+
+            report_content += (
+                f"Packet Number: "
+                f"{get_value(request, 'packet_number')}\n"
+            )
+
+            report_content += (
+                f"Source IP: {get_value(request, 'source_ip')}\n"
+            )
+
+            report_content += (
+                f"Source Port: {get_value(request, 'source_port')}\n"
+            )
+
+            report_content += (
+                f"Destination IP: "
+                f"{get_value(request, 'destination_ip')}\n"
+            )
+
+            report_content += (
+                f"Destination Port: "
+                f"{get_value(request, 'destination_port')}\n"
+            )
+
+            report_content += (
+                "------------------------------------------\n"
+            )
+
+    else:
+        report_content += "No HTTP requests found.\n"
+
+    report_content += "\n"
+
+    # ==========================================
+    # DNS SUMMARY
     # ==========================================
 
     report_content += "========== DNS Summary ==========\n"
@@ -126,7 +503,6 @@ def generate_report(results, output_path):
         f"{dns_transaction_stats.get('no_response', 0)}\n"
     )
 
-    # Most Queried Domain
     if dns_queries:
 
         max_count = max(dns_queries.values())
@@ -142,7 +518,6 @@ def generate_report(results, output_path):
             f"({max_count} queries)\n"
         )
 
-    # Most Used Query Type
     if dns_query_types:
 
         max_count = max(dns_query_types.values())
@@ -161,7 +536,7 @@ def generate_report(results, output_path):
     report_content += "\n"
 
     # ==========================================
-    # DNS Basic Statistics
+    # DNS BASIC STATISTICS
     # ==========================================
 
     report_content += "========== DNS Basic Statistics ==========\n"
@@ -177,11 +552,10 @@ def generate_report(results, output_path):
     report_content += "\n"
 
     # ==========================================
-    # DNS Query Analysis
+    # DNS QUERY ANALYSIS
     # ==========================================
 
     report_content += "========== DNS Query Analysis ==========\n"
-
     report_content += "\n--- Top 3 DNS Queries ---\n"
 
     if dns_queries:
@@ -203,9 +577,7 @@ def generate_report(results, output_path):
     if dns_query_types:
 
         for query_type, count in dns_query_types.items():
-
             type_name = get_dns_type_label(query_type)
-
             report_content += f"{type_name}: {count}\n"
 
     else:
@@ -214,19 +586,16 @@ def generate_report(results, output_path):
     report_content += "\n"
 
     # ==========================================
-    # DNS Response Analysis
+    # DNS RESPONSE ANALYSIS
     # ==========================================
 
     report_content += "========== DNS Response Analysis ==========\n"
-
     report_content += "\n--- DNS Response Types ---\n"
 
     if dns_response_types:
 
         for response_type, count in dns_response_types.items():
-
             type_name = get_dns_type_label(response_type)
-
             report_content += f"{type_name}: {count}\n"
 
     else:
@@ -237,9 +606,7 @@ def generate_report(results, output_path):
     if dns_response_code_stats:
 
         for response_code, count in dns_response_code_stats.items():
-
             code_name = get_dns_response_code_label(response_code)
-
             report_content += f"{code_name}: {count}\n"
 
     else:
@@ -248,7 +615,7 @@ def generate_report(results, output_path):
     report_content += "\n"
 
     # ==========================================
-    # DNS Answer Records
+    # DNS ANSWER RECORDS
     # ==========================================
 
     report_content += "========== DNS Answer Records ==========\n"
@@ -287,7 +654,7 @@ def generate_report(results, output_path):
     report_content += "\n"
 
     # ==========================================
-    # DNS IP Mapping
+    # DNS IP MAPPING
     # ==========================================
 
     report_content += "========== DNS IP Mapping ==========\n"
@@ -314,7 +681,7 @@ def generate_report(results, output_path):
     report_content += "\n"
 
     # ==========================================
-    # DNS Transactions
+    # DNS TRANSACTIONS
     # ==========================================
 
     report_content += "========== DNS Transactions ==========\n"
@@ -323,7 +690,6 @@ def generate_report(results, output_path):
 
         for transaction_key, transaction in dns_transactions.items():
 
-            # Get original DNS Transaction ID
             transaction_id = transaction.get(
                 "transaction_id",
                 transaction_key[0]
@@ -350,7 +716,9 @@ def generate_report(results, output_path):
 
                 response_code = response["response_code"]
 
-                response_code_name = get_dns_response_code_label(response_code)
+                response_code_name = get_dns_response_code_label(
+                    response_code
+                )
 
                 report_content += (
                     f"Response Code: {response_code_name}\n"
@@ -362,7 +730,6 @@ def generate_report(results, output_path):
 
                     for answer in response["answers"]:
 
-                        # FIX: Support both "name" and "domain"
                         domain = get_value(
                             answer,
                             "name",
@@ -404,7 +771,7 @@ def generate_report(results, output_path):
     report_content += "\n"
 
     # ==========================================
-    # DNS Transaction Statistics
+    # DNS TRANSACTION STATISTICS
     # ==========================================
 
     report_content += "========== DNS Transaction Statistics ==========\n"
@@ -418,16 +785,111 @@ def generate_report(results, output_path):
     report_content += "\n"
 
     # ==========================================
-    # Save Report
+    # SAVE REPORT WITHOUT OVERWRITING
     # ==========================================
 
-    import os
     output_directory = os.path.dirname(output_path)
+
     if output_directory:
         os.makedirs(output_directory, exist_ok=True)
 
-    with open(output_path, "w", encoding="utf-8") as report_file:
+    base_path, extension = os.path.splitext(output_path)
 
+    final_path = output_path
+    counter = 2
+
+    while os.path.exists(final_path):
+        final_path = f"{base_path}_{counter}{extension}"
+        counter += 1
+
+    with open(final_path, "w", encoding="utf-8") as report_file:
         report_file.write(report_content)
 
-    print(f"Report saved successfully: {output_path}")
+    print(f"Report saved successfully: {final_path}")
+
+    return final_path
+
+
+# ==========================================
+# JSON EXPORT
+# ==========================================
+
+def _json_safe(value):
+    """Convert analysis results into something json.dump accepts."""
+
+    if isinstance(value, dict):
+        return {
+            (
+                key if isinstance(key, (str, int, float, bool))
+                or key is None
+                else str(key)
+            ): _json_safe(item)
+            for key, item in value.items()
+        }
+
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe(item) for item in value]
+
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+
+    # Scapy time values (EDecimal), bytes, etc.
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def save_json_report(results, output_path):
+    """
+    Save the full analysis (plus findings) as JSON.
+    Existing files are never overwritten (same rule as the text report).
+    """
+
+    data = _json_safe(results)
+
+    data["findings"] = generate_findings(results)
+
+    # Tuple keys of connections / transactions become readable lists
+    data["tcp_connections"] = [
+        {"id": str(key), **_json_safe(connection)}
+        for key, connection in results.get("tcp_connections", {}).items()
+    ]
+
+    data["dns_transactions"] = [
+        _json_safe(transaction)
+        for transaction in results.get("dns_transactions", {}).values()
+    ]
+
+    data["tcp_sequence_stats"] = _json_safe(
+        results.get("tcp_sequence_stats", {})
+    )
+
+    data["tcp_sequence_events"] = [
+        _json_safe(event)
+        for event in results.get("tcp_sequence_events", [])
+    ]
+
+    output_directory = os.path.dirname(output_path)
+
+    if output_directory:
+        os.makedirs(output_directory, exist_ok=True)
+
+    base_path, extension = os.path.splitext(output_path)
+
+    final_path = output_path
+    counter = 2
+
+    while os.path.exists(final_path):
+        final_path = f"{base_path}_{counter}{extension}"
+        counter += 1
+
+    with open(final_path, "w", encoding="utf-8") as json_file:
+        json.dump(data, json_file, indent=2, ensure_ascii=False)
+
+    print(f"JSON report saved successfully: {final_path}")
+
+    return final_path
