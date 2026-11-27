@@ -69,7 +69,7 @@ I also improved my Python coding skills, learned how to use Python libraries, an
 
 ## Author
 
-Created by Ahmad Alhalwany
+Created by Ahmad Alhalawani
 
 ## License
 
