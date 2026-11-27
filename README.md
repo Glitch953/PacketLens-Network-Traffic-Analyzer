@@ -1,5 +1,9 @@
 # PacketLens
 
+![Python](https://img.shields.io/badge/Python-3776AB?style=for-the-badge&logo=python&logoColor=white)
+![Scapy](https://img.shields.io/badge/Scapy-Network_Analysis-green?style=for-the-badge)
+![License](https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge)
+
 PacketLens is a tool made with python it use scapy. it help digital forensic investigator to see the packets in Wireshark.
 
 ## Why I made it
@@ -74,3 +78,6 @@ Created by Ahmad Alhalawani
 ## License
 
 This project is licensed under the MIT License. See the LICENSE file for details.
+
+
+![Scapy](https://img.shields.io/badge/Scapy-Network_Analysis-green?style=for-the-badge)
