@@ -436,6 +436,18 @@ def generate_report(results, output_path):
             )
 
             report_content += (
+                f"Content-Length: {get_value(request, 'content_length')}\n"
+            )
+
+            report_content += (
+                f"Body: {get_value(request, 'body', default='No Body')}\n"
+            )
+
+            report_content += (
+                f"Body length: {get_value(request, "body_length", default=0)} bytes\n"
+            )
+
+            report_content += (
                 f"Time: "
                 f"{format_timestamp(request.get('timestamp'))}\n"
             )

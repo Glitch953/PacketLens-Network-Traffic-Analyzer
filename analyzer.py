@@ -13,7 +13,7 @@ from scapy.all import (
 )
 
 from http_analyzer import analyze_http_payload
-from packet_utils import get_tcp_payload
+from packet_utils import get_tcp_payload, signed_sequence_difference
 from tcp_sequence_tracker import TCPSequenceTracker
 
 
@@ -228,16 +228,238 @@ def get_fin_sequence_end(tcp, payload_size=None):
 # HTTP STREAM REASSEMBLY
 # ==========================================
 
-def create_http_stream():
+def create_http_stream(
+    syn_seq=None,
+    connection_key=None,
+    endpoints=None,
+):
+    """Create a per-direction TCP stream reassembly state for HTTP."""
+
+    base_seq = ((int(syn_seq) + 1) & 0xFFFFFFFF) if syn_seq is not None else None
+    src_ip, dst_ip, src_port, dst_port = endpoints or (None, None, None, None)
 
     return {
-        "next_seq": None,
-        "pending": {},
-        "buffer": bytearray()
+        "syn_known": syn_seq is not None,
+        "base_seq": base_seq,
+        "start_seq": base_seq,
+        "next_seq": base_seq,
+        "buffer_offset": 0,
+        "buffer": bytearray(),
+        "consumed_ranges": [],
+        "pending": [],
+        "segment_meta": [],
+        "byte_provenance": [],
+        "connection_key": connection_key,
+        "source_ip": src_ip,
+        "destination_ip": dst_ip,
+        "source_port": src_port,
+        "destination_port": dst_port,
     }
 
 
-def add_tcp_payload(stream, tcp, payload=None):
+def _merge_consumed_range(consumed_ranges, start, end):
+    """Insert [start, end) into sorted disjoint consumed_ranges."""
+
+    if start >= end:
+        return consumed_ranges
+
+    merged = []
+    inserted = False
+
+    for c_start, c_end in consumed_ranges:
+        if c_end < start:
+            merged.append((c_start, c_end))
+        elif end < c_start:
+            if not inserted:
+                merged.append((start, end))
+                inserted = True
+            merged.append((c_start, c_end))
+        else:
+            start = min(start, c_start)
+            end = max(end, c_end)
+
+    if not inserted:
+        merged.append((start, end))
+
+    return merged
+
+
+def _subtract_consumed_ranges(start, payload, consumed_ranges):
+    """Return unconsumed (offset, bytes) slices of payload starting at start."""
+
+    if not consumed_ranges:
+        return [(start, payload)]
+
+    end = start + len(payload)
+    cursor = start
+    slices = []
+
+    for c_start, c_end in consumed_ranges:
+        if c_end <= cursor:
+            continue
+        if c_start >= end:
+            break
+        if cursor < c_start:
+            slices.append((cursor, payload[cursor - start:c_start - start]))
+        cursor = max(cursor, c_end)
+        if cursor >= end:
+            break
+
+    if cursor < end:
+        slices.append((cursor, payload[cursor - start:]))
+
+    return slices
+
+def _subtract_ranges(start, payload, ranges):
+    """Return payload slices that do not overlap any existing range."""
+
+    if not payload:
+        return []
+
+    end = start + len(payload)
+    cursor = start
+    slices = []
+
+    for r_start, r_end in sorted(ranges):
+        if r_end <= cursor:
+            continue
+
+        if r_start >= end:
+            break
+
+        if cursor < r_start:
+            slices.append((
+                cursor,
+                payload[cursor - start:r_start - start]
+            ))
+
+        cursor = max(cursor, r_end)
+
+        if cursor >= end:
+            break
+
+    if cursor < end:
+        slices.append((
+            cursor,
+            payload[cursor - start:]
+        ))
+
+    return slices
+
+def _insert_pending_segment(pending, start, payload):
+    """Merge (start, payload) into sorted disjoint pending segments without duplication."""
+
+    if not payload:
+        return pending
+
+    end = start + len(payload)
+    result = []
+    inserted = False
+    merged_start = start
+    chunks = []
+    cursor = start
+
+    for p_start, p_data in pending:
+        p_end = p_start + len(p_data)
+
+        if p_end < start:
+            result.append((p_start, p_data))
+            continue
+
+        if end < p_start:
+            if not inserted:
+                if cursor < end:
+                    chunks.append(payload[cursor - start:])
+                result.append((merged_start, b"".join(chunks)))
+                inserted = True
+            result.append((p_start, p_data))
+            continue
+
+        if p_start < merged_start:
+            merged_start = p_start
+            chunks.append(p_data)
+            cursor = p_end
+        else:
+            if p_start > cursor:
+                chunks.append(payload[cursor - start:p_start - start])
+            chunks.append(p_data)
+            cursor = max(cursor, p_end)
+
+    if not inserted:
+        if cursor < end:
+            chunks.append(payload[cursor - start:])
+        result.append((merged_start, b"".join(chunks)))
+
+    return result
+
+
+def _advance_stream_buffer(stream):
+    """Pull contiguous pending segments into buffer and skip consumed gaps."""
+
+    buffer = stream["buffer"]
+
+    while True:
+        if not buffer and stream["consumed_ranges"]:
+            offset = stream["buffer_offset"]
+            jumped = False
+            remaining = []
+
+            for c_start, c_end in stream["consumed_ranges"]:
+                if c_end <= offset:
+                    continue
+                if c_start <= offset < c_end:
+                    stream["buffer_offset"] = c_end
+                    jumped = True
+                    continue
+                remaining.append((c_start, c_end))
+
+            stream["consumed_ranges"] = remaining
+            if jumped:
+                continue
+
+        frontier = stream["buffer_offset"] + len(buffer)
+
+        next_consumed_start = None
+        for c_start, _ in stream["consumed_ranges"]:
+            if c_start >= frontier:
+                next_consumed_start = c_start
+                break
+
+        if next_consumed_start is not None and frontier == next_consumed_start:
+            break
+
+        if not stream["pending"]:
+            break
+
+        p_start, p_data = stream["pending"][0]
+        if p_start > frontier:
+            break
+
+        stream["pending"].pop(0)
+        p_end = p_start + len(p_data)
+
+        if p_end <= frontier:
+            continue
+
+        chunk = p_data[frontier - p_start:]
+
+        if next_consumed_start is not None and frontier + len(chunk) > next_consumed_start:
+            take = next_consumed_start - frontier
+            buffer.extend(chunk[:take])
+            stream["pending"].insert(0, (next_consumed_start, chunk[take:]))
+            break
+
+        buffer.extend(chunk)
+
+    if stream["base_seq"] is not None:
+        stream["start_seq"] = (stream["base_seq"] + stream["buffer_offset"]) & 0xFFFFFFFF
+        stream["next_seq"] = (
+            stream["base_seq"] + stream["buffer_offset"] + len(stream["buffer"])
+        ) & 0xFFFFFFFF
+
+
+def add_tcp_payload(stream, tcp, payload=None, packet_number=None, timestamp=None):
+    """Reassemble TCP payload segments in sequence order, handling gaps, overlaps, and out-of-order arrival."""
 
     if payload is None:
         payload = bytes(tcp.payload)
@@ -247,93 +469,106 @@ def add_tcp_payload(stream, tcp, payload=None):
 
     sequence = int(tcp.seq)
 
-    # Initialize expected sequence number
-    if stream["next_seq"] is None:
-
+    if stream["base_seq"] is None:
+        stream["base_seq"] = sequence
+        stream["start_seq"] = sequence
         stream["next_seq"] = sequence
 
-    expected = stream["next_seq"]
+    frontier = stream["buffer_offset"] + len(stream["buffer"])
+    frontier_seq = (stream["base_seq"] + frontier) & 0xFFFFFFFF
+    start = frontier + signed_sequence_difference(sequence, frontier_seq)
+    end = start + len(payload)
 
-    # --------------------------------------
-    # Handle duplicate / overlapping data
-    # --------------------------------------
+    if start < 0:
+        if stream["syn_known"]:
+            if end <= 0:
+                return
+            payload = payload[-start:]
+            start = 0
+            end = len(payload)
+        else:
+            # No SYN was observed, so this segment starts earlier than any seen so far: rebase.
+            shift = -start
+            stream["base_seq"] = sequence
+            stream["consumed_ranges"] = [
+                (c_start + shift, c_end + shift)
+                for c_start, c_end in stream["consumed_ranges"]
+            ]
+            if stream["buffer_offset"] > 0:
+                stream["consumed_ranges"] = _merge_consumed_range(
+                    stream["consumed_ranges"],
+                    shift,
+                    shift + stream["buffer_offset"],
+                )
 
-    if sequence_ge(expected, sequence):
+            shifted_pending = [
+                (p_start + shift, p_data)
+                for p_start, p_data in stream["pending"]
+            ]
+            if stream["buffer"]:
+                shifted_pending = _insert_pending_segment(
+                    shifted_pending,
+                    shift + stream["buffer_offset"],
+                    bytes(stream["buffer"]),
+                )
+                stream["buffer"].clear()
 
-        overlap = (
-            expected - sequence
-        ) & 0xFFFFFFFF
+            stream["pending"] = shifted_pending
+            stream["buffer_offset"] = 0
+            stream["segment_meta"] = [
+                (m_start + shift, m_end + shift, m_pkt, m_ts)
+                for m_start, m_end, m_pkt, m_ts in stream["segment_meta"]
+            ]
+            stream["byte_provenance"] = [
+                (p_start + shift, p_end + shift, p_pkt, p_ts)
+                for p_start, p_end, p_pkt, p_ts in stream["byte_provenance"]
+            ]
+            start = 0
+            end = len(payload)
 
-        if overlap >= len(payload):
+    if packet_number is not None or timestamp is not None:
+        stream["segment_meta"].append((start, end, packet_number, timestamp))
+
+    if start < stream["buffer_offset"]:
+        if end <= stream["buffer_offset"]:
             return
+        payload = payload[stream["buffer_offset"] - start:]
+        start = stream["buffer_offset"]
 
-        payload = payload[overlap:]
+    occupied_ranges = list(stream["consumed_ranges"])
 
-        sequence = expected
+    if stream["buffer"]:
+        occupied_ranges.append((
+            stream["buffer_offset"],
+            stream["buffer_offset"] + len(stream["buffer"])
+        ))
 
-    # --------------------------------------
-    # Out-of-order TCP segments
-    # --------------------------------------
+    for p_start, p_data in stream["pending"]:
+        occupied_ranges.append((
+            p_start,
+            p_start + len(p_data)
+        ))
 
-    if sequence != expected:
+    new_slices = _subtract_ranges(start, payload, occupied_ranges)
 
-        existing = stream["pending"].get(sequence)
+    for slice_start, slice_data in new_slices:
+        if not slice_data:
+            continue
 
-        if existing is None or len(payload) > len(existing):
+        stream["byte_provenance"].append((
+            slice_start,
+            slice_start + len(slice_data),
+            packet_number,
+            timestamp
+        ))
 
-            stream["pending"][sequence] = payload
+        stream["pending"] = _insert_pending_segment(
+            stream["pending"],
+            slice_start,
+            slice_data
+        )
 
-        return
-
-    # --------------------------------------
-    # Append contiguous data
-    # --------------------------------------
-
-    stream["buffer"].extend(payload)
-
-    stream["next_seq"] = (
-        stream["next_seq"] + len(payload)
-    ) & 0xFFFFFFFF
-
-    # --------------------------------------
-    # Process pending segments
-    # --------------------------------------
-
-    while True:
-
-        found = False
-
-        for pending_seq, pending_data in list(
-            stream["pending"].items()
-        ):
-
-            expected = stream["next_seq"]
-
-            if sequence_ge(expected, pending_seq):
-
-                overlap = (
-                    expected - pending_seq
-                ) & 0xFFFFFFFF
-
-                del stream["pending"][pending_seq]
-
-                if overlap >= len(pending_data):
-                    continue
-
-                pending_data = pending_data[overlap:]
-
-                stream["buffer"].extend(pending_data)
-
-                stream["next_seq"] = (
-                    expected + len(pending_data)
-                ) & 0xFFFFFFFF
-
-                found = True
-
-                break
-
-        if not found:
-            break
+    _advance_stream_buffer(stream)
 
 
 # ==========================================
@@ -352,7 +587,7 @@ def get_http_content_length(headers):
         if name.strip().lower() == b"content-length":
 
             try:
-                return int(value.strip())
+                return max(0, int(value.strip()))
 
             except ValueError:
                 return 0
@@ -376,10 +611,11 @@ MAX_HTTP_HEADER_BYTES = 65536
 
 def resync_http_buffer(buffer):
     """
-    Drop leading bytes that cannot be the start of an HTTP message.
+    Synchronize the buffer with a valid HTTP message.
 
-    Leftover bytes (a chunked body, binary data, a truncated capture)
-    would otherwise block every later request in the same stream.
+    Do not discard unknown leading bytes when no later HTTP token exists;
+    they may be non-HTTP bytes before an HTTP message or an out-of-order
+    segment waiting for its earlier part.
     """
 
     if not buffer:
@@ -387,7 +623,6 @@ def resync_http_buffer(buffer):
 
     head = bytes(buffer[:9])
 
-    # Valid start of a message, or a token still arriving in pieces
     for token in HTTP_START_TOKENS:
         if head.startswith(token) or token.startswith(head):
             return
@@ -397,58 +632,104 @@ def resync_http_buffer(buffer):
         for token in HTTP_START_TOKENS
     ]
 
-    positions = [pos for pos in positions if pos > 0]
+    positions = [
+        pos for pos in positions
+        if pos > 0
+    ]
 
     if positions:
         del buffer[:min(positions)]
 
-    elif len(buffer) > 9:
-        # Keep the tail: a token may be split across two packets
-        del buffer[:-9]
 
-
-def extract_http_requests(stream):
+def extract_http_requests(stream, finalize=False):
+    """Extract complete HTTP requests from the contiguous stream buffer."""
 
     requests = []
-
     buffer = stream["buffer"]
 
     while True:
+        if not buffer:
+            break
 
-        resync_http_buffer(buffer)
+        head = bytes(buffer[:9])
+        starts_http = any(head.startswith(token) for token in HTTP_START_TOKENS)
+        maybe_http_prefix = (
+            not finalize
+            and len(buffer) < 9
+            and any(token.startswith(head) for token in HTTP_START_TOKENS)
+        )
+
+        if maybe_http_prefix:
+            break
+
+        if not starts_http:
+            # Wait for a potentially earlier out-of-order segment if no SYN was
+            # seen and nothing before buffer_offset has been consumed yet.
+            might_have_earlier_segment = (
+                not finalize
+                and not stream["syn_known"]
+                and stream["buffer_offset"] == 0
+                and not stream["consumed_ranges"]
+            )
+
+            if might_have_earlier_segment:
+                if len(buffer) > MAX_HTTP_HEADER_BYTES:
+                    before_len = len(buffer)
+                    resync_http_buffer(buffer)
+                    removed = before_len - len(buffer)
+                    if removed == 0:
+                        removed = len(buffer)
+                        del buffer[:]
+                    stream["buffer_offset"] += removed
+                    _advance_stream_buffer(stream)
+                    continue
+                break
+
+            before_len = len(buffer)
+            resync_http_buffer(buffer)
+            removed = before_len - len(buffer)
+            if removed > 0:
+                stream["buffer_offset"] += removed
+                _advance_stream_buffer(stream)
+                continue
+
+            if len(buffer) > MAX_HTTP_HEADER_BYTES:
+                stream["buffer_offset"] += len(buffer)
+                del buffer[:]
+                _advance_stream_buffer(stream)
+            break
 
         header_end = buffer.find(b"\r\n\r\n")
 
         # Headers are incomplete
         if header_end == -1:
-
             if len(buffer) > MAX_HTTP_HEADER_BYTES:
+                stream["buffer_offset"] += len(buffer)
                 del buffer[:]
-
+                _advance_stream_buffer(stream)
             break
 
         headers = bytes(buffer[:header_end])
-
         content_length = get_http_content_length(headers)
-
-        message_length = (
-            header_end + 4 + content_length
-        )
+        message_length = header_end + 4 + content_length
 
         # Wait for the complete body
         if len(buffer) < message_length:
             break
 
-        complete_message = bytes(
-            buffer[:message_length]
-        )
+        msg_start = stream["buffer_offset"]
+        msg_end = msg_start + message_length
+        complete_message = bytes(buffer[:message_length])
 
         result = analyze_http_payload(complete_message)
 
-        # Remove processed message
         del buffer[:message_length]
+        stream["buffer_offset"] += message_length
+        _advance_stream_buffer(stream)
 
         if result is not None:
+            result["_msg_start"] = msg_start
+            result["_msg_end"] = msg_end
             requests.append(result)
 
     return requests
@@ -944,6 +1225,69 @@ def analyze_packets(packets):
 
     sequence_tracker = TCPSequenceTracker(verbose=False)
 
+    def record_http_requests(
+        stream,
+        extracted_requests,
+        packet_number=None,
+        timestamp=None,
+    ):
+        nonlocal http_request_count
+
+        for http_result in extracted_requests:
+            msg_start = http_result.pop("_msg_start", None)
+            msg_end = http_result.pop("_msg_end", None)
+
+            req_packet_number = packet_number
+            req_timestamp = timestamp
+
+            if req_packet_number is None and msg_start is not None and msg_end is not None:
+                best_pkt = None
+                best_ts = None
+                for m_start, m_end, m_pkt, m_ts in stream["segment_meta"]:
+                    if m_end > msg_start and m_start < msg_end:
+                        if best_pkt is None or (m_pkt is not None and m_pkt > best_pkt):
+                            best_pkt = m_pkt
+                            best_ts = m_ts
+                req_packet_number = best_pkt
+                req_timestamp = best_ts
+
+            packet_numbers = sorted({
+                p_pkt
+                for p_start, p_end, p_pkt, p_ts in stream["byte_provenance"]
+                if (
+                    p_pkt is not None
+                    and msg_start is not None
+                    and msg_end is not None
+                    and p_end > msg_start
+                    and p_start < msg_end
+                )
+            })
+
+            http_request_count += 1
+            http_method_counts[http_result["method"]] += 1
+
+            if http_result["host"]:
+                http_host_counts[http_result["host"]] += 1
+
+            http_requests.append({
+                "method": http_result["method"],
+                "path": http_result["path"],
+                "version": http_result["version"],
+                "host": http_result["host"],
+                "user_agent": http_result.get("user_agent"),
+                "content_length": http_result.get("content_length"),
+                "body": http_result.get("body"),
+                "body_length": http_result.get("body_length"),
+                "timestamp": req_timestamp,
+                "packet_number": req_packet_number,
+                "packet_numbers": packet_numbers,
+                "source_ip": stream["source_ip"],
+                "destination_ip": stream["destination_ip"],
+                "source_port": stream["source_port"],
+                "destination_port": stream["destination_port"],
+                "connection_key": stream["connection_key"],
+            })
+
     # ======================================
     # PROCESS PACKETS
     # ======================================
@@ -1208,15 +1552,36 @@ def analyze_packets(packets):
 
                         if stream_key not in http_streams:
 
-                            http_streams[stream_key] = create_http_stream()
+                            connection = tcp_connections[active_key]
+
+                            sender = (
+                                "client"
+                                if (
+                                    src_ip == connection["endpoints"]["client_ip"]
+                                    and src_port == connection["endpoints"]["client_port"]
+                                )
+                                else "server"
+                            )
+
+                            syn_seq = connection["syn_sequence_numbers"][sender]
+
+                            http_streams[stream_key] = create_http_stream(
+                                syn_seq=syn_seq,
+                                connection_key=active_key,
+                                endpoints=endpoints,
+                            )
 
                         stream = http_streams[stream_key]
+
+                        pkt_timestamp = get_packet_timestamp(packet)
 
                         # Reassemble TCP payload
                         add_tcp_payload(
                             stream,
                             packet[TCP],
-                            tcp_payload
+                            tcp_payload,
+                            packet_number=packet_number,
+                            timestamp=pkt_timestamp,
                         )
 
                         # Extract complete HTTP requests
@@ -1224,49 +1589,12 @@ def analyze_packets(packets):
                             stream
                         )
 
-                        for http_result in extracted_requests:
-
-                            http_request_count += 1
-
-                            http_method_counts[
-                                http_result["method"]
-                            ] += 1
-
-                            if http_result["host"]:
-
-                                http_host_counts[
-                                    http_result["host"]
-                                ] += 1
-
-                            http_requests.append({
-
-                                "method": http_result["method"],
-
-                                "path": http_result["path"],
-
-                                "version": http_result["version"],
-
-                                "host": http_result["host"],
-
-                                "user_agent": http_result.get(
-                                    "user_agent"
-                                ),
-
-                                "timestamp": get_packet_timestamp(
-                                    packet
-                                ),
-
-                                "packet_number": packet_number,
-
-                                "source_ip": src_ip,
-
-                                "destination_ip": dst_ip,
-
-                                "source_port": src_port,
-
-                                "destination_port": dst_port
-
-                            })
+                        record_http_requests(
+                            stream,
+                            extracted_requests,
+                            packet_number=packet_number,
+                            timestamp=pkt_timestamp,
+                        )
 
         # ==================================
         # DNS DETECTION
@@ -1415,6 +1743,12 @@ def analyze_packets(packets):
 
                 unmatched_responses += 1
 
+    # Flush any midstream HTTP streams that held leading non-HTTP bytes
+    # waiting for a potentially earlier out-of-order segment.
+    for stream in http_streams.values():
+        extracted_requests = extract_http_requests(stream, finalize=True)
+        record_http_requests(stream, extracted_requests)
+
     # ======================================
     # DNS TRANSACTION STATISTICS
     # ======================================
@@ -1537,6 +1871,6 @@ def analyze_packets(packets):
 
         "http_host_counts": http_host_counts,
 
-        "http_stats": http_stats
+        "http_stats": http_stats,
 
     }

@@ -290,6 +290,13 @@ def test_json_report_is_valid_json():
     assert data["http_request_count"] == 1
     assert data["tcp_connections"][0]["endpoints"]["server_port"] == 80
     assert isinstance(data["findings"], list)
+    assert len(data["http_requests"]) == 1
+
+    req = data["http_requests"][0]
+
+    assert "packet_numbers" in req
+    assert req["packet_numbers"] == [4]
+    assert req["packet_number"] == 4
 
 
 # ------------------------------------------------------------------
