@@ -8,7 +8,7 @@ PacketLens is a Python tool that uses Scapy to analyze network traffic from PCAP
 
 ## Why I made it
 
-I made PacketLens to help digital forensic investigators analyze PCAP files more easily.
+I made PacketLens to help digital forensic investigators analyze PCAP files more easy.
 Analyzing thousands of packets its takes a lot of time. PacketLens helps find important information about network activity, so investigators can understand what happened faster and know where to look next.
 
 It is an early version (about 24 hours of work so far).
