@@ -1,0 +1,100 @@
+name: Build PacketLens release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset_name: PacketLens-Windows.zip
+          - os: ubuntu-22.04
+            asset_name: PacketLens-Linux.zip
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install pyinstaller
+
+      - name: Run test suite
+        run: python -m pytest -q
+
+      - name: Build executable
+        run: python -m PyInstaller --clean --noconfirm --onefile --name PacketLens --collect-all scapy main.py
+
+      - name: Smoke-test Windows executable
+        if: runner.os == 'Windows'
+        run: dist/PacketLens.exe --help
+
+      - name: Smoke-test Linux executable
+        if: runner.os == 'Linux'
+        run: ./dist/PacketLens --help
+
+      - name: Package Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path package | Out-Null
+          Copy-Item dist/PacketLens.exe package/PacketLens.exe
+          Copy-Item RELEASE_README.txt package/RELEASE_README.txt
+          Compress-Archive -Path package/* -DestinationPath PacketLens-Windows.zip
+
+      - name: Package Linux executable
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p package
+          cp dist/PacketLens package/PacketLens
+          chmod +x package/PacketLens
+          cp RELEASE_README.txt package/RELEASE_README.txt
+          cd package
+          zip -r ../PacketLens-Linux.zip .
+
+      - name: Upload packaged executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: packetlens-${{ runner.os }}
+          path: PacketLens-*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source for release notes
+        uses: actions/checkout@v4
+
+      - name: Download build assets
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: PacketLens ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          files: release-assets/**/*.zip
